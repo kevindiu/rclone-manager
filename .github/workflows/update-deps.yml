@@ -1,0 +1,138 @@
+name: Update Dependencies
+
+on:
+  schedule:
+    # Every Monday at 01:00 UTC (09:00 Asia/Hong_Kong)
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      update_go:
+        description: "Update Go version (go.mod, Dockerfile, ci.yml)"
+        type: boolean
+        default: true
+      update_node:
+        description: "Update Node.js LTS version (Dockerfile, ci.yml)"
+        type: boolean
+        default: true
+      update_rclone:
+        description: "Update rclone version (Dockerfile, Makefile, ci.yml)"
+        type: boolean
+        default: true
+      update_go_mods:
+        description: "Update Go module dependencies (go get -u ./...)"
+        type: boolean
+        default: true
+      update_npm:
+        description: "Update npm dependencies (npm update)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-dependencies
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update pinned toolchain versions
+        id: versions
+        run: |
+          args=()
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.update_go }}" = "true" ]; then
+            args+=("--update-go")
+          fi
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.update_node }}" = "true" ]; then
+            args+=("--update-node")
+          fi
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.update_rclone }}" = "true" ]; then
+            args+=("--update-rclone")
+          fi
+
+          if [ ${#args[@]} -gt 0 ]; then
+            python3 .github/scripts/update_deps.py "${args[@]}"
+          else
+            python3 .github/scripts/update_deps.py --current-only
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.versions.outputs.go_version }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.versions.outputs.node_version }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Update Go modules
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.update_go_mods }}
+        run: |
+          go get -u ./...
+          go mod tidy
+
+      - name: Update npm packages
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.update_npm }}
+        working-directory: web
+        run: npm update
+
+      - name: Check for changes
+        id: diff
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify frontend (lint, test, build)
+        if: steps.diff.outputs.changed == 'true'
+        working-directory: web
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+
+      - name: Install rclone ${{ steps.versions.outputs.rclone_version }} (verified SHA256)
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          RCLONE_VER: ${{ steps.versions.outputs.rclone_version }}
+        run: |
+          curl -fsSL "https://downloads.rclone.org/v${RCLONE_VER}/rclone-v${RCLONE_VER}-linux-amd64.zip" -o /tmp/rclone.zip
+          curl -fsSL "https://downloads.rclone.org/v${RCLONE_VER}/SHA256SUMS" -o /tmp/rclone.sha256
+          grep "rclone-v${RCLONE_VER}-linux-amd64.zip$" /tmp/rclone.sha256 | sed "s|rclone-v${RCLONE_VER}-linux-amd64.zip|/tmp/rclone.zip|" | sha256sum -c -
+          unzip -q /tmp/rclone.zip -d /tmp/rclone
+          sudo mv "/tmp/rclone/rclone-v${RCLONE_VER}-linux-amd64/rclone" /usr/local/bin/rclone
+
+      - name: Verify backend (vet, race tests)
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          mkdir -p web/dist && touch web/dist/.keep
+          go vet ./...
+          go test -race ./...
+
+      - name: Create Pull Request
+        if: steps.diff.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "chore(deps): update dependencies and toolchain versions"
+          branch: chore/update-dependencies
+          delete-branch: true
+          title: "chore(deps): update dependencies and toolchain versions"
+          labels: dependencies
+          body: |
+            Automated weekly dependency and toolchain update.
+
+            ### Toolchain Summary
+            ${{ steps.versions.outputs.toolchain_summary }}
+
+            ### Checks Run
+            - `npm run lint`, `npm test`, `npm run build`
+            - `go vet ./...`, `go test -race ./...`
