@@ -80,7 +80,10 @@ jobs:
       - name: Update npm packages
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.update_npm }}
         working-directory: web
-        run: npm update
+        run: |
+          npm update
+          npx biome migrate --write
+          npx biome format --write src
 
       - name: Check for changes
         id: diff
