@@ -19,7 +19,6 @@ ROOT = Path(__file__).resolve().parents[2]
 GO_MOD = ROOT / "go.mod"
 DOCKERFILE = ROOT / "Dockerfile"
 MAKEFILE = ROOT / "Makefile"
-CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def fetch_json(url: str) -> object:
@@ -146,15 +145,9 @@ def update_go(dry_run: bool) -> tuple[str, str | None]:
         f"golang:{latest}-alpine",
         read_text(DOCKERFILE),
     )
-    ci_yml = re.sub(
-        r'(go-version:\s*")\d+\.\d+(?:\.\d+)?(")',
-        rf"\g<1>{latest}\g<2>",
-        read_text(CI_YML),
-    )
 
     write_text(GO_MOD, go_mod, dry_run)
     write_text(DOCKERFILE, dockerfile, dry_run)
-    write_text(CI_YML, ci_yml, dry_run)
     return latest, f"Go: `{cur}` -> `{latest}`"
 
 
@@ -169,14 +162,8 @@ def update_node(dry_run: bool) -> tuple[str, str | None]:
         f"node:{latest}-alpine",
         read_text(DOCKERFILE),
     )
-    ci_yml = re.sub(
-        r'(node-version:\s*")\d+(")',
-        rf"\g<1>{latest}\g<2>",
-        read_text(CI_YML),
-    )
 
     write_text(DOCKERFILE, dockerfile, dry_run)
-    write_text(CI_YML, ci_yml, dry_run)
     return latest, f"Node.js: `{cur}` -> `{latest}`"
 
 
@@ -198,11 +185,9 @@ def update_rclone(dry_run: bool) -> tuple[str, str | None]:
         read_text(MAKEFILE),
         flags=re.MULTILINE,
     )
-    ci_yml = read_text(CI_YML).replace(cur, latest)
 
     write_text(DOCKERFILE, dockerfile, dry_run)
     write_text(MAKEFILE, makefile, dry_run)
-    write_text(CI_YML, ci_yml, dry_run)
     return latest, f"rclone: `{cur}` -> `{latest}`"
 
 

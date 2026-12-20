@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       update_go:
-        description: "Update Go version (go.mod, Dockerfile, ci.yml)"
+        description: "Update Go version (go.mod, Dockerfile)"
         type: boolean
         default: true
       update_node:
-        description: "Update Node.js LTS version (Dockerfile, ci.yml)"
+        description: "Update Node.js LTS version (Dockerfile)"
         type: boolean
         default: true
       update_rclone:
-        description: "Update rclone version (Dockerfile, Makefile, ci.yml)"
+        description: "Update rclone version (Dockerfile, Makefile)"
         type: boolean
         default: true
       update_go_mods:
