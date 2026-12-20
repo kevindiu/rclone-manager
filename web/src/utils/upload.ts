@@ -10,8 +10,7 @@ export const BATCH_MAX_FILES = 80;
 export const BATCH_MAX_BYTES = 64 * 1024 * 1024;
 
 export type UploadWorkItem =
-  | { kind: 'single'; item: QueuedUpload }
-  | { kind: 'batch'; items: QueuedUpload[] };
+  { kind: 'single'; item: QueuedUpload } | { kind: 'batch'; items: QueuedUpload[] };
 
 interface DropFileSystemEntry {
   isFile: boolean;
