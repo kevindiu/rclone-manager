@@ -1,7 +1,7 @@
 APP_NAME := rclone-manager
 IMAGE ?= ghcr.io/kevindiu/rclone-manager
 APP_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-RCLONE_VERSION ?= 1.76.0
+RCLONE_VERSION ?= 1.76.1
 
 .PHONY: build-web lint-web test-web build-go build vet test check dev docker-build docker-buildx docker-push clean
 
