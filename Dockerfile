@@ -1,5 +1,5 @@
 # Pinned rclone version (never floating :latest) so upgrades are explicit & reproducible.
-ARG RCLONE_VERSION=1.76.0
+ARG RCLONE_VERSION=1.76.1
 ARG APP_VERSION=dev
 
 FROM rclone/rclone:${RCLONE_VERSION} AS rclone-bin
@@ -35,7 +35,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
  && chmod 1777 /rootfs/tmp
 
 FROM scratch
-ARG RCLONE_VERSION=1.76.0
+ARG RCLONE_VERSION=1.76.1
 ARG APP_VERSION=dev
 LABEL org.opencontainers.image.title="rclone-manager" \
       org.opencontainers.image.description="Self-hosted, provider-agnostic rclone backup & cloud storage manager" \
