@@ -23,7 +23,7 @@ on:
         type: boolean
         default: true
       update_npm:
-        description: "Update npm dependencies (npm update)"
+        description: "Update npm dependencies (minor/patch + lockfile)"
         type: boolean
         default: true
 
@@ -43,6 +43,8 @@ jobs:
 
       - name: Update pinned toolchain versions
         id: versions
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           args=()
           if [ "${{ github.event_name != 'workflow_dispatch' || inputs.update_go }}" = "true" ]; then
@@ -81,18 +83,15 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.update_npm }}
         working-directory: web
         run: |
+          npx --yes npm-check-updates -u --target minor
+          npm install
           npm update
-          npx biome migrate --write
-          npx biome format --write src
+          npx --no-install biome migrate --write
+          npx --no-install biome format --write src
 
-      - name: Check for changes
+      - name: Check for changes and summarize diff
         id: diff
-        run: |
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: python3 .github/scripts/update_deps.py --summarize-diff
 
       - name: Verify frontend (lint, test, build)
         if: steps.diff.outputs.changed == 'true'
@@ -114,12 +113,21 @@ jobs:
           unzip -q /tmp/rclone.zip -d /tmp/rclone
           sudo mv "/tmp/rclone/rclone-v${RCLONE_VER}-linux-amd64/rclone" /usr/local/bin/rclone
 
-      - name: Verify backend (vet, race tests)
+      - name: Ensure embedded web/dist placeholder exists and vet backend
         if: steps.diff.outputs.changed == 'true'
         run: |
           mkdir -p web/dist && touch web/dist/.keep
           go vet ./...
-          go test -race ./...
+
+      - name: Lint backend (golangci-lint)
+        if: steps.diff.outputs.changed == 'true'
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+
+      - name: Test backend (race)
+        if: steps.diff.outputs.changed == 'true'
+        run: go test -race ./...
 
       - name: Create Pull Request
         if: steps.diff.outputs.changed == 'true'
@@ -136,6 +144,9 @@ jobs:
             ### Toolchain Summary
             ${{ steps.versions.outputs.toolchain_summary }}
 
+            ### Dependency Changes
+            ${{ steps.diff.outputs.dep_summary }}
+
             ### Checks Run
             - `npm run lint`, `npm test`, `npm run build`
-            - `go vet ./...`, `go test -race ./...`
+            - `go vet ./...`, `golangci-lint`, `go test -race ./...`

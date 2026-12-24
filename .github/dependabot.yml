@@ -1,55 +1,9 @@
+# Dependabot manages GitHub Actions workflow pins only.
+# Go modules, npm packages, and synchronized toolchain/Docker versions (Go, Node.js, rclone)
+# are managed together in .github/workflows/update-deps.yml so biome migrations/formatting
+# and cross-file pins (Dockerfile, go.mod, Makefile) stay in sync without conflicting PRs.
 version: 2
 updates:
-  - package-ecosystem: "gomod"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-      timezone: "Asia/Hong_Kong"
-    open-pull-requests-limit: 5
-    groups:
-      go-dependencies:
-        patterns:
-          - "*"
-        update-types:
-          - "minor"
-          - "patch"
-    labels:
-      - "dependencies"
-      - "go"
-
-  - package-ecosystem: "npm"
-    directory: "/web"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-      timezone: "Asia/Hong_Kong"
-    open-pull-requests-limit: 5
-    groups:
-      npm-dependencies:
-        patterns:
-          - "*"
-        update-types:
-          - "minor"
-          - "patch"
-    labels:
-      - "dependencies"
-      - "frontend"
-
-  - package-ecosystem: "docker"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-      timezone: "Asia/Hong_Kong"
-    open-pull-requests-limit: 3
-    labels:
-      - "dependencies"
-      - "docker"
-
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

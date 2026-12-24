@@ -3,6 +3,8 @@
 
 Usage:
   python3 .github/scripts/update_deps.py [--update-go] [--update-node] [--update-rclone] [--dry-run]
+  python3 .github/scripts/update_deps.py --current-only
+  python3 .github/scripts/update_deps.py --summarize-diff
 """
 
 from __future__ import annotations
@@ -11,7 +13,10 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -20,30 +25,93 @@ GO_MOD = ROOT / "go.mod"
 DOCKERFILE = ROOT / "Dockerfile"
 MAKEFILE = ROOT / "Makefile"
 
+USER_AGENT = "rclone-manager-dependency-updater"
+RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
+
+
+def _build_headers(url: str, accept: str | None = None) -> dict[str, str]:
+    headers = {"User-Agent": USER_AGENT}
+    if accept:
+        headers["Accept"] = accept
+    if url.startswith("https://api.github.com/"):
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        headers.setdefault("Accept", "application/vnd.github+json")
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+    return headers
+
+
+def _retry_delay(attempt: int, err: Exception | None = None) -> float:
+    if isinstance(err, urllib.error.HTTPError) and err.headers:
+        retry_after = err.headers.get("Retry-After")
+        if retry_after and retry_after.isdigit():
+            return min(float(retry_after), 30.0)
+    return float(2**attempt)
+
+
+def _urlopen_with_retry(
+    url: str,
+    *,
+    method: str = "GET",
+    accept: str | None = None,
+    retries: int = 3,
+    timeout: int = 20,
+) -> tuple[int, bytes]:
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(
+            url,
+            method=method,
+            headers=_build_headers(url, accept=accept),
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = b"" if method == "HEAD" else resp.read()
+                return resp.status, body
+        except urllib.error.HTTPError as err:
+            last_err = err
+            if err.code in RETRYABLE_HTTP_CODES and attempt + 1 < retries:
+                time.sleep(_retry_delay(attempt, err))
+                continue
+            body_preview = ""
+            try:
+                body_preview = err.read(200).decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            detail = f": {body_preview}" if body_preview else ""
+            raise RuntimeError(f"HTTP {err.code} for {method} {url}{detail}") from err
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            last_err = err
+            if attempt + 1 < retries:
+                time.sleep(_retry_delay(attempt))
+                continue
+            raise RuntimeError(f"Request failed for {method} {url}: {err}") from err
+    raise RuntimeError(f"Request failed for {method} {url}: {last_err}")
+
+
+def fetch_text(url: str, *, accept: str | None = None) -> str:
+    _, body = _urlopen_with_retry(url, method="GET", accept=accept)
+    return body.decode("utf-8")
+
 
 def fetch_json(url: str) -> object:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": "rclone-manager-dependency-updater",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return json.loads(fetch_text(url, accept="application/json"))
 
 
 def url_exists(url: str) -> bool:
-    req = urllib.request.Request(
-        url,
-        method="HEAD",
-        headers={"User-Agent": "rclone-manager-dependency-updater"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return 200 <= resp.status < 300
-    except Exception:
+        status, _ = _urlopen_with_retry(url, method="HEAD")
+        return 200 <= status < 300
+    except RuntimeError as err:
+        if "HTTP 404 " in str(err):
+            return False
+        print(f"Warning: availability check failed ({err})", file=sys.stderr)
         return False
+
+
+def docker_tag_exists(repo: str, tag: str) -> bool:
+    return url_exists(f"https://hub.docker.com/v2/repositories/{repo}/tags/{tag}")
 
 
 def parse_version(ver: str) -> tuple[int, ...]:
@@ -87,13 +155,26 @@ def latest_node_major() -> str:
 
 
 def latest_rclone_version() -> str:
+    # Prefer rclone's official version.txt to avoid GitHub API rate limits on shared runners.
+    try:
+        text = fetch_text("https://downloads.rclone.org/version.txt").strip()
+        m = re.match(r"^rclone\s+v(\d+\.\d+\.\d+)\b", text)
+        if m:
+            return m.group(1)
+        print(
+            f"Warning: unexpected downloads.rclone.org/version.txt format: {text!r}; falling back to GitHub API",
+            file=sys.stderr,
+        )
+    except RuntimeError as err:
+        print(
+            f"Warning: failed to read downloads.rclone.org/version.txt ({err}); falling back to GitHub API",
+            file=sys.stderr,
+        )
+
     release = fetch_json("https://api.github.com/repos/rclone/rclone/releases/latest")
     tag = str(release.get("tag_name", "")).lstrip("v")  # type: ignore[union-attr]
     if not re.match(r"^\d+\.\d+\.\d+$", tag):
         raise RuntimeError(f"Unexpected rclone release tag: {tag!r}")
-    sha_url = f"https://downloads.rclone.org/v{tag}/SHA256SUMS"
-    if not url_exists(sha_url):
-        raise RuntimeError(f"rclone SHA256SUMS not available yet at {sha_url}")
     return tag
 
 
@@ -133,6 +214,13 @@ def update_go(dry_run: bool) -> tuple[str, str | None]:
     if parse_version(latest) <= parse_version(cur):
         return cur, None
 
+    if not docker_tag_exists("library/golang", f"{latest}-alpine"):
+        print(
+            f"Warning: skipping Go {latest} because Docker image golang:{latest}-alpine is not available yet",
+            file=sys.stderr,
+        )
+        return cur, None
+
     go_mod = re.sub(
         r"^(go\s+)\d+\.\d+(\.\d+)?",
         rf"\g<1>{latest}",
@@ -140,6 +228,8 @@ def update_go(dry_run: bool) -> tuple[str, str | None]:
         count=1,
         flags=re.MULTILINE,
     )
+    # Remove any pinned older toolchain directive so go.mod remains consistent with the new Go minor.
+    go_mod = re.sub(r"^toolchain\s+go\S+\n", "", go_mod, flags=re.MULTILINE)
     dockerfile = re.sub(
         r"golang:\d+\.\d+(?:\.\d+)?-alpine",
         f"golang:{latest}-alpine",
@@ -155,6 +245,13 @@ def update_node(dry_run: bool) -> tuple[str, str | None]:
     cur = current_node_version()
     latest = latest_node_major()
     if int(latest) <= int(cur):
+        return cur, None
+
+    if not docker_tag_exists("library/node", f"{latest}-alpine"):
+        print(
+            f"Warning: skipping Node.js {latest} because Docker image node:{latest}-alpine is not available yet",
+            file=sys.stderr,
+        )
         return cur, None
 
     dockerfile = re.sub(
@@ -173,6 +270,21 @@ def update_rclone(dry_run: bool) -> tuple[str, str | None]:
     if parse_version(latest) <= parse_version(cur):
         return cur, None
 
+    sha_url = f"https://downloads.rclone.org/v{latest}/SHA256SUMS"
+    if not url_exists(sha_url):
+        print(
+            f"Warning: skipping rclone {latest} because {sha_url} is not available yet",
+            file=sys.stderr,
+        )
+        return cur, None
+
+    if not docker_tag_exists("rclone/rclone", latest):
+        print(
+            f"Warning: skipping rclone {latest} because Docker image rclone/rclone:{latest} is not available yet",
+            file=sys.stderr,
+        )
+        return cur, None
+
     dockerfile = re.sub(
         r"^(ARG RCLONE_VERSION=)\d+\.\d+\.\d+$",
         rf"\g<1>{latest}",
@@ -189,6 +301,101 @@ def update_rclone(dry_run: bool) -> tuple[str, str | None]:
     write_text(DOCKERFILE, dockerfile, dry_run)
     write_text(MAKEFILE, makefile, dry_run)
     return latest, f"rclone: `{cur}` -> `{latest}`"
+
+
+def _git_output(*args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout
+
+
+def _summarize_go_mod_diff(diff_text: str) -> list[str]:
+    removed: dict[str, str] = {}
+    added: dict[str, str] = {}
+    pattern = re.compile(r"^([+-])\s+(\S+)\s+(v\S+)")
+    for line in diff_text.splitlines():
+        if line.startswith(("---", "+++")):
+            continue
+        m = pattern.match(line)
+        if not m:
+            continue
+        sign, mod, ver = m.groups()
+        if sign == "-":
+            removed[mod] = ver
+        else:
+            added[mod] = ver
+    items: list[str] = []
+    for mod in sorted(set(removed) | set(added)):
+        old, new = removed.get(mod), added.get(mod)
+        if old and new and old != new:
+            items.append(f"`{mod}`: `{old}` -> `{new}`")
+        elif new and not old:
+            items.append(f"`{mod}`: added `{new}`")
+        elif old and not new:
+            items.append(f"`{mod}`: removed `{old}`")
+    return items
+
+
+def _summarize_package_json_diff() -> list[str]:
+    pkg_path = ROOT / "web" / "package.json"
+    if not pkg_path.exists():
+        return []
+    try:
+        old_data = json.loads(_git_output("show", "HEAD:web/package.json"))
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        return []
+    new_data = json.loads(read_text(pkg_path))
+
+    old_deps: dict[str, str] = {}
+    new_deps: dict[str, str] = {}
+    for section in ("dependencies", "devDependencies"):
+        old_deps.update(old_data.get(section, {}))
+        new_deps.update(new_data.get(section, {}))
+
+    items: list[str] = []
+    for pkg in sorted(set(old_deps) | set(new_deps)):
+        old, new = old_deps.get(pkg), new_deps.get(pkg)
+        if old and new and old != new:
+            items.append(f"`{pkg}`: `{old}` -> `{new}`")
+        elif new and not old:
+            items.append(f"`{pkg}`: added `{new}`")
+        elif old and not new:
+            items.append(f"`{pkg}`: removed `{old}`")
+    return items
+
+
+def summarize_git_diff() -> tuple[bool, str]:
+    status_lines = [line for line in _git_output("status", "--porcelain").splitlines() if line.strip()]
+    if not status_lines:
+        return False, "No dependency changes."
+
+    lines: list[str] = []
+    go_items = _summarize_go_mod_diff(_git_output("diff", "-U0", "--", "go.mod"))
+    if go_items:
+        lines.append("#### Go Modules")
+        lines.extend(f"- {item}" for item in go_items)
+
+    npm_items = _summarize_package_json_diff()
+    if npm_items:
+        if lines:
+            lines.append("")
+        lines.append("#### npm Packages")
+        lines.extend(f"- {item}" for item in npm_items)
+
+    changed_files = [entry[3:] for entry in status_lines if len(entry) > 3]
+    if not lines:
+        lines.append("Updated files:")
+        lines.extend(f"- `{path}`" for path in changed_files)
+    else:
+        lines.append("")
+        lines.append(f"Modified files: {', '.join(f'`{path}`' for path in changed_files)}")
+
+    return True, "\n".join(lines)
 
 
 def set_github_output(values: dict[str, str]) -> None:
@@ -210,8 +417,20 @@ def main() -> int:
     parser.add_argument("--update-node", action="store_true", help="Check and update Node.js version")
     parser.add_argument("--update-rclone", action="store_true", help="Check and update rclone version")
     parser.add_argument("--current-only", action="store_true", help="Only emit current versions without checking upstream")
+    parser.add_argument("--summarize-diff", action="store_true", help="Emit git change status and dependency summary")
     parser.add_argument("--dry-run", action="store_true", help="Print changes without modifying files")
     args = parser.parse_args()
+
+    if args.summarize_diff:
+        changed, dep_summary = summarize_git_diff()
+        print(dep_summary)
+        set_github_output(
+            {
+                "changed": "true" if changed else "false",
+                "dep_summary": dep_summary,
+            }
+        )
+        return 0
 
     run_all = not (args.update_go or args.update_node or args.update_rclone or args.current_only)
     changes: list[str] = []
