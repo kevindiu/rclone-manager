@@ -2,7 +2,7 @@
 """Check and update pinned toolchain & runtime versions (Go, Node.js, rclone).
 
 Usage:
-  python3 .github/scripts/update_deps.py [--update-go] [--update-node] [--update-rclone] [--dry-run]
+  python3 .github/scripts/update_deps.py [--update-go] [--update-node] [--update-rclone] [--update-golangci-lint] [--dry-run]
   python3 .github/scripts/update_deps.py --current-only
   python3 .github/scripts/update_deps.py --summarize-diff
 """
@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 GO_MOD = ROOT / "go.mod"
 DOCKERFILE = ROOT / "Dockerfile"
 MAKEFILE = ROOT / "Makefile"
+GOLANGCI_VERSION_FILE = ROOT / ".golangci-version"
 
 USER_AGENT = "rclone-manager-dependency-updater"
 RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
@@ -208,6 +209,44 @@ def current_rclone_version() -> str:
     return m.group(1)
 
 
+def current_golangci_lint_version() -> str:
+    ver = read_text(GOLANGCI_VERSION_FILE).strip()
+    if not re.match(r"^v\d+\.\d+\.\d+$", ver):
+        raise RuntimeError(f"Invalid or missing version in {GOLANGCI_VERSION_FILE.name}: {ver!r}")
+    return ver
+
+
+def latest_golangci_lint_version(cur_major: int) -> tuple[str | None, str | None]:
+    releases = fetch_json("https://api.github.com/repos/golangci/golangci-lint/releases?per_page=30")
+    best_same_major: tuple[int, int, int] | None = None
+    best_newer_major: tuple[int, int, int] | None = None
+    for rel in releases:  # type: ignore[union-attr]
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = str(rel.get("tag_name", "")).strip()
+        m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag)
+        if not m:
+            continue
+        candidate = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if candidate[0] == cur_major:
+            if best_same_major is None or candidate > best_same_major:
+                best_same_major = candidate
+        elif candidate[0] > cur_major:
+            if best_newer_major is None or candidate > best_newer_major:
+                best_newer_major = candidate
+    same_str = (
+        f"v{best_same_major[0]}.{best_same_major[1]}.{best_same_major[2]}"
+        if best_same_major is not None
+        else None
+    )
+    newer_str = (
+        f"v{best_newer_major[0]}.{best_newer_major[1]}.{best_newer_major[2]}"
+        if best_newer_major is not None
+        else None
+    )
+    return same_str, newer_str
+
+
 def update_go(dry_run: bool) -> tuple[str, str | None]:
     cur = current_go_version()
     latest = latest_go_minor()
@@ -303,6 +342,28 @@ def update_rclone(dry_run: bool) -> tuple[str, str | None]:
     return latest, f"rclone: `{cur}` -> `{latest}`"
 
 
+def update_golangci_lint(dry_run: bool) -> tuple[str, str | None, str | None]:
+    cur = current_golangci_lint_version()
+    cur_major = parse_version(cur)[0]
+    latest, newer_major = latest_golangci_lint_version(cur_major)
+    major_notice = (
+        f"- `golangci-lint`: `{cur}` -> `{newer_major}` (requires `.golangci.yml` review)"
+        if newer_major
+        else None
+    )
+    if latest is None:
+        print(
+            f"Warning: could not find a stable golangci-lint v{cur_major}.x release",
+            file=sys.stderr,
+        )
+        return cur, None, major_notice
+    if parse_version(latest) <= parse_version(cur):
+        return cur, None, major_notice
+
+    write_text(GOLANGCI_VERSION_FILE, f"{latest}\n", dry_run)
+    return latest, f"golangci-lint: `{cur}` -> `{latest}`", major_notice
+
+
 def _git_output(*args: str) -> str:
     res = subprocess.run(
         ["git", *args],
@@ -369,33 +430,81 @@ def _summarize_package_json_diff() -> list[str]:
     return items
 
 
-def summarize_git_diff() -> tuple[bool, str]:
+def _summarize_npm_majors(npm_majors_file: Path | None) -> list[str]:
+    if npm_majors_file is None or not npm_majors_file.exists():
+        return []
+    try:
+        data = json.loads(read_text(npm_majors_file))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict) or not data:
+        return []
+
+    cur_deps: dict[str, str] = {}
+    pkg_path = ROOT / "web" / "package.json"
+    if pkg_path.exists():
+        try:
+            pkg_data = json.loads(read_text(pkg_path))
+            for section in ("dependencies", "devDependencies"):
+                cur_deps.update(pkg_data.get(section, {}))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    items: list[str] = []
+    for pkg in sorted(data):
+        new_ver = str(data[pkg])
+        old_ver = cur_deps.get(pkg)
+        if old_ver and old_ver != new_ver:
+            items.append(f"`{pkg}`: `{old_ver}` -> `{new_ver}`")
+        elif not old_ver:
+            items.append(f"`{pkg}`: `{new_ver}`")
+    return items
+
+
+def summarize_git_diff(
+    npm_majors_file: Path | None = None,
+    major_notice: str = "",
+) -> tuple[bool, str, str]:
     status_lines = [line for line in _git_output("status", "--porcelain").splitlines() if line.strip()]
     if not status_lines:
-        return False, "No dependency changes."
-
-    lines: list[str] = []
-    go_items = _summarize_go_mod_diff(_git_output("diff", "-U0", "--", "go.mod"))
-    if go_items:
-        lines.append("#### Go Modules")
-        lines.extend(f"- {item}" for item in go_items)
-
-    npm_items = _summarize_package_json_diff()
-    if npm_items:
-        if lines:
-            lines.append("")
-        lines.append("#### npm Packages")
-        lines.extend(f"- {item}" for item in npm_items)
-
-    changed_files = [entry[3:] for entry in status_lines if len(entry) > 3]
-    if not lines:
-        lines.append("Updated files:")
-        lines.extend(f"- `{path}`" for path in changed_files)
+        changed = False
+        dep_summary = "No dependency changes."
     else:
-        lines.append("")
-        lines.append(f"Modified files: {', '.join(f'`{path}`' for path in changed_files)}")
+        changed = True
+        lines: list[str] = []
+        go_items = _summarize_go_mod_diff(_git_output("diff", "-U0", "--", "go.mod"))
+        if go_items:
+            lines.append("#### Go Modules")
+            lines.extend(f"- {item}" for item in go_items)
 
-    return True, "\n".join(lines)
+        npm_items = _summarize_package_json_diff()
+        if npm_items:
+            if lines:
+                lines.append("")
+            lines.append("#### npm Packages")
+            lines.extend(f"- {item}" for item in npm_items)
+
+        changed_files = [entry[3:] for entry in status_lines if len(entry) > 3]
+        if not lines:
+            lines.append("Updated files:")
+            lines.extend(f"- `{path}`" for path in changed_files)
+        else:
+            lines.append("")
+            lines.append(f"Modified files: {', '.join(f'`{path}`' for path in changed_files)}")
+        dep_summary = "\n".join(lines)
+
+    major_lines: list[str] = []
+    if major_notice.strip():
+        major_lines.extend(major_notice.strip().splitlines())
+    for item in _summarize_npm_majors(npm_majors_file):
+        major_lines.append(f"- {item}")
+
+    if major_lines:
+        major_updates = "### Available Major Updates (Manual Review)\n" + "\n".join(major_lines)
+    else:
+        major_updates = ""
+
+    return changed, dep_summary, major_updates
 
 
 def set_github_output(values: dict[str, str]) -> None:
@@ -416,28 +525,46 @@ def main() -> int:
     parser.add_argument("--update-go", action="store_true", help="Check and update Go version")
     parser.add_argument("--update-node", action="store_true", help="Check and update Node.js version")
     parser.add_argument("--update-rclone", action="store_true", help="Check and update rclone version")
+    parser.add_argument("--update-golangci-lint", action="store_true", help="Check and update golangci-lint version")
     parser.add_argument("--current-only", action="store_true", help="Only emit current versions without checking upstream")
     parser.add_argument("--summarize-diff", action="store_true", help="Emit git change status and dependency summary")
+    parser.add_argument("--npm-majors-file", type=Path, default=None, help="Optional JSON output from npm-check-updates --jsonUpgraded")
+    parser.add_argument("--major-notice", default="", help="Optional newline-separated major update notices from version check")
     parser.add_argument("--dry-run", action="store_true", help="Print changes without modifying files")
     args = parser.parse_args()
 
     if args.summarize_diff:
-        changed, dep_summary = summarize_git_diff()
+        changed, dep_summary, major_updates = summarize_git_diff(
+            args.npm_majors_file,
+            args.major_notice,
+        )
         print(dep_summary)
+        if major_updates:
+            print()
+            print(major_updates)
         set_github_output(
             {
                 "changed": "true" if changed else "false",
                 "dep_summary": dep_summary,
+                "major_updates": major_updates,
             }
         )
         return 0
 
-    run_all = not (args.update_go or args.update_node or args.update_rclone or args.current_only)
+    run_all = not (
+        args.update_go
+        or args.update_node
+        or args.update_rclone
+        or args.update_golangci_lint
+        or args.current_only
+    )
     changes: list[str] = []
+    major_notices: list[str] = []
 
     go_ver = current_go_version()
     node_ver = current_node_version()
     rclone_ver = current_rclone_version()
+    golangci_ver = current_golangci_lint_version()
 
     if not args.current_only:
         if args.update_go or run_all:
@@ -455,6 +582,13 @@ def main() -> int:
             if msg:
                 changes.append(msg)
 
+        if args.update_golangci_lint or run_all:
+            golangci_ver, msg, notice = update_golangci_lint(args.dry_run)
+            if msg:
+                changes.append(msg)
+            if notice:
+                major_notices.append(notice)
+
     summary = "\n".join(f"- {c}" for c in changes) if changes else "No toolchain version updates needed."
     print(summary)
     set_github_output(
@@ -462,6 +596,8 @@ def main() -> int:
             "go_version": go_ver,
             "node_version": node_ver,
             "rclone_version": rclone_ver,
+            "golangci_lint_version": golangci_ver,
+            "major_notice": "\n".join(major_notices),
             "toolchain_summary": summary,
         }
     )

@@ -18,6 +18,10 @@ on:
         description: "Update rclone version (Dockerfile, Makefile)"
         type: boolean
         default: true
+      update_golangci_lint:
+        description: "Update golangci-lint version (.golangci-version)"
+        type: boolean
+        default: true
       update_go_mods:
         description: "Update Go module dependencies (go get -u ./...)"
         type: boolean
@@ -56,6 +60,9 @@ jobs:
           if [ "${{ github.event_name != 'workflow_dispatch' || inputs.update_rclone }}" = "true" ]; then
             args+=("--update-rclone")
           fi
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.update_golangci_lint }}" = "true" ]; then
+            args+=("--update-golangci-lint")
+          fi
 
           if [ ${#args[@]} -gt 0 ]; then
             python3 .github/scripts/update_deps.py "${args[@]}"
@@ -87,11 +94,14 @@ jobs:
           npm install
           npm update
           npx --no-install biome migrate --write
-          npx --no-install biome format --write src
+          npx --no-install biome check --write src
+          npx --yes npm-check-updates --jsonUpgraded > /tmp/npm-majors.json || true
 
       - name: Check for changes and summarize diff
         id: diff
-        run: python3 .github/scripts/update_deps.py --summarize-diff
+        env:
+          MAJOR_NOTICE: ${{ steps.versions.outputs.major_notice }}
+        run: python3 .github/scripts/update_deps.py --summarize-diff --npm-majors-file /tmp/npm-majors.json --major-notice "$MAJOR_NOTICE"
 
       - name: Verify frontend (lint, test, build)
         if: steps.diff.outputs.changed == 'true'
@@ -123,11 +133,34 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.15.0
+          version: ${{ steps.versions.outputs.golangci_lint_version }}
 
       - name: Test backend (race)
         if: steps.diff.outputs.changed == 'true'
         run: go test -race ./...
+
+      - name: Set up Docker Buildx
+        if: steps.diff.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Verify Docker build
+        if: steps.diff.outputs.changed == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: rclone-manager:ci-verify
+          build-args: |
+            APP_VERSION=ci-verify
+          cache-from: type=gha
+
+      - name: Smoke test Docker image
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          RCLONE_VER: ${{ steps.versions.outputs.rclone_version }}
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/rclone rclone-manager:ci-verify version | grep -F "v${RCLONE_VER}"
 
       - name: Create Pull Request
         if: steps.diff.outputs.changed == 'true'
@@ -146,7 +179,8 @@ jobs:
 
             ### Dependency Changes
             ${{ steps.diff.outputs.dep_summary }}
-
+            ${{ steps.diff.outputs.major_updates }}
             ### Checks Run
             - `npm run lint`, `npm test`, `npm run build`
             - `go vet ./...`, `golangci-lint`, `go test -race ./...`
+            - `docker build` + `rclone version` smoke test

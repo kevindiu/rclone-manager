@@ -55,9 +55,12 @@ jobs:
       - name: Ensure embedded web/dist placeholder exists
         run: mkdir -p web/dist && touch web/dist/.keep
       - run: go vet ./...
+      - name: Read pinned golangci-lint version
+        id: golangci
+        run: echo "version=$(tr -d '[:space:]' < .golangci-version)" >> "$GITHUB_OUTPUT"
       - uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.15.0
+          version: ${{ steps.golangci.outputs.version }}
       - run: go test -race -v ./...
 
   docker:
