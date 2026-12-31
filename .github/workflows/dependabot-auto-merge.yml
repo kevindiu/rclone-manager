@@ -1,0 +1,61 @@
+name: Auto-merge Dependabot PRs
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    steps:
+      - name: Merge verified Dependabot PR
+        working-directory: /tmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid HEAD_SHA: $HEAD_SHA" >&2
+            exit 1
+          fi
+
+          PR_NUMBER="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&per_page=100" \
+            --jq ".[] | select(.head.sha == \"${HEAD_SHA}\" and .user.login == \"dependabot[bot]\" and .draft == false) | .number" \
+            | head -n 1)"
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No matching open Dependabot PR found for SHA $HEAD_SHA; skipping."
+            exit 0
+          fi
+
+          for _ in 1 2 3 4 5; do
+            state="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json mergeable --jq '.mergeable')"
+            if [ "$state" = "MERGEABLE" ]; then
+              break
+            fi
+            if [ "$state" = "CONFLICTING" ]; then
+              echo "PR #$PR_NUMBER has merge conflicts; skipping auto-merge." >&2
+              exit 1
+            fi
+            sleep 3
+          done
+
+          if ! gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --merge --delete-branch; then
+            echo "Direct merge did not complete; attempting to enable GitHub auto-merge..."
+            gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --merge --delete-branch
+          fi

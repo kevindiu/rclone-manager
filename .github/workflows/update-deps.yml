@@ -2,8 +2,8 @@ name: Update Dependencies
 
 on:
   schedule:
-    # Every Monday at 01:00 UTC (09:00 Asia/Hong_Kong)
-    - cron: "0 1 * * 1"
+    # Daily at 01:00 UTC (09:00 Asia/Hong_Kong)
+    - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
       update_go:
@@ -28,6 +28,10 @@ on:
         default: true
       update_npm:
         description: "Update npm dependencies (minor/patch + lockfile)"
+        type: boolean
+        default: true
+      auto_merge:
+        description: "Automatically merge the PR after all checks pass"
         type: boolean
         default: true
 
@@ -163,6 +167,7 @@ jobs:
           docker run --rm --entrypoint /usr/local/bin/rclone rclone-manager:ci-verify version | grep -F "v${RCLONE_VER}"
 
       - name: Create Pull Request
+        id: cpr
         if: steps.diff.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v8
         with:
@@ -172,7 +177,7 @@ jobs:
           title: "chore(deps): update dependencies and toolchain versions"
           labels: dependencies
           body: |
-            Automated weekly dependency and toolchain update.
+            Automated daily dependency and toolchain update.
 
             ### Toolchain Summary
             ${{ steps.versions.outputs.toolchain_summary }}
@@ -184,3 +189,32 @@ jobs:
             - `npm run lint`, `npm test`, `npm run build`
             - `go vet ./...`, `golangci-lint`, `go test -race ./...`
             - `docker build` + `rclone version` smoke test
+
+      - name: Auto-merge Pull Request
+        if: >-
+          steps.diff.outputs.changed == 'true' &&
+          steps.cpr.outputs.pull-request-number != '' &&
+          (github.event_name != 'workflow_dispatch' || inputs.auto_merge)
+        working-directory: /tmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: |
+          set -euo pipefail
+          # Wait briefly for GitHub to finish computing PR mergeability
+          for _ in 1 2 3 4 5; do
+            state="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json mergeable --jq '.mergeable')"
+            if [ "$state" = "MERGEABLE" ]; then
+              break
+            fi
+            if [ "$state" = "CONFLICTING" ]; then
+              echo "PR #$PR_NUMBER has merge conflicts; skipping auto-merge." >&2
+              exit 1
+            fi
+            sleep 3
+          done
+
+          if ! gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --merge --delete-branch; then
+            echo "Direct merge did not complete; attempting to enable GitHub auto-merge..."
+            gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --merge --delete-branch
+          fi
