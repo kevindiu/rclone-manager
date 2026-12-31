@@ -135,7 +135,7 @@ jobs:
 
       - name: Lint backend (golangci-lint)
         if: steps.diff.outputs.changed == 'true'
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: ${{ steps.versions.outputs.golangci_lint_version }}
 
